@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/sproutpanel/roots/internal/filesystem"
 )
 
 // imageOwner is the uid/gid a container image runs as.
@@ -44,6 +45,12 @@ func (sm *ServerManager) serverOwner(ctx context.Context, uuid string) (int, int
 		sm.imageOwnerMu.Unlock()
 	}
 	return owner.UID, owner.GID, true
+}
+
+// ServerOwner returns the uid/gid the given server's container runs as. It is
+// used by the SFTP server so uploads land owned by the game server's user.
+func (sm *ServerManager) ServerOwner(ctx context.Context, uuid string) (int, int, bool) {
+	return sm.serverOwner(ctx, uuid)
 }
 
 // chownForServer hands ownership of the given paths to the server container's
@@ -867,7 +874,7 @@ func (sm *ServerManager) DecompressFile(w http.ResponseWriter, r *http.Request) 
 
 		if file.FileInfo().IsDir() {
 			// Create directory
-			if err := os.MkdirAll(filePath, file.Mode()); err != nil {
+			if err := os.MkdirAll(filePath, file.Mode().Perm()|0700); err != nil {
 				http.Error(w, "Failed to create directory", http.StatusInternalServerError)
 				return
 			}
@@ -881,7 +888,7 @@ func (sm *ServerManager) DecompressFile(w http.ResponseWriter, r *http.Request) 
 		}
 
 		// Create the file
-		outFile, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, file.Mode())
+		outFile, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, file.Mode().Perm()|0600)
 		if err != nil {
 			http.Error(w, "Failed to create file", http.StatusInternalServerError)
 			return
@@ -1109,9 +1116,11 @@ type ChownFilesRequest struct {
 }
 
 // ChownFiles handles POST /api/servers/{uuid}/files/chown
-// It recursively resets ownership of the given path (default: the whole server
-// directory) to the uid/gid the server's container runs as, repairing files
-// that ended up owned by another user (e.g. root).
+// It repairs permissions under the given path (default: the whole server
+// directory): ownership (user and group) is reset to the uid/gid the server's
+// container runs as, and modes are widened so that user can read and write
+// every file and enter every directory. This fixes files that ended up owned
+// by another user (e.g. root) or with restrictive modes from an archive.
 func (sm *ServerManager) ChownFiles(w http.ResponseWriter, r *http.Request) {
 	uuid := chi.URLParam(r, "uuid")
 	serverDir := filepath.Join(sm.config.Storage.Servers, uuid)
@@ -1141,7 +1150,7 @@ func (sm *ServerManager) ChownFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := os.Stat(fullPath); err != nil {
+	if _, err := os.Lstat(fullPath); err != nil {
 		if os.IsNotExist(err) {
 			http.Error(w, "Path not found", http.StatusNotFound)
 		} else {
@@ -1156,17 +1165,26 @@ func (sm *ServerManager) ChownFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sm.logger.Info("repairing file ownership", "uuid", uuid, "path", req.Path, "uid", uid, "gid", gid)
-	if err := chownRecursive(fullPath, uid, gid); err != nil {
-		http.Error(w, fmt.Sprintf("Failed to change ownership: %v", err), http.StatusInternalServerError)
+	// Only root can give files away. When the daemon runs unprivileged, files
+	// it creates already belong to it, so just repair the modes.
+	chown := os.Geteuid() == 0
+
+	sm.logger.Info("repairing file permissions", "uuid", uuid, "path", req.Path, "uid", uid, "gid", gid, "chown", chown)
+	result := filesystem.RepairPermissions(fullPath, uid, gid, chown)
+	if err := result.Err(); err != nil {
+		sm.logger.Warn("file permission repair incomplete", "uuid", uuid, "path", req.Path, "error", err)
+		http.Error(w, fmt.Sprintf("Failed to repair permissions: %v", err), http.StatusInternalServerError)
 		return
 	}
+	sm.logger.Info("file permissions repaired", "uuid", uuid, "path", req.Path, "files", result.Scanned, "modes_fixed", result.ModesFixed)
 
 	response := struct {
-		Path string `json:"path"`
-		UID  int    `json:"uid"`
-		GID  int    `json:"gid"`
-	}{Path: req.Path, UID: uid, GID: gid}
+		Path       string `json:"path"`
+		UID        int    `json:"uid"`
+		GID        int    `json:"gid"`
+		Files      int    `json:"files"`
+		ModesFixed int    `json:"modes_fixed"`
+	}{Path: req.Path, UID: uid, GID: gid, Files: result.Scanned, ModesFixed: result.ModesFixed}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)

@@ -2,6 +2,7 @@ package sftp
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -27,12 +28,24 @@ import (
 // high-latency links.
 const sftpMaxTxPacket = 256 * 1024
 
+// OwnerResolver returns the uid/gid a server's container runs as. ok is false
+// when the server is unknown.
+type OwnerResolver func(ctx context.Context, serverUUID string) (uid, gid int, ok bool)
+
 // Server represents an SFTP server
 type Server struct {
-	config   *config.Config
-	logger   *slog.Logger
-	listener net.Listener
-	sshConfig *ssh.ServerConfig
+	config        *config.Config
+	logger        *slog.Logger
+	listener      net.Listener
+	sshConfig     *ssh.ServerConfig
+	ownerResolver OwnerResolver
+}
+
+// SetOwnerResolver tells the SFTP server how to find the user a game server
+// runs as, so uploaded files and created directories are handed to that user
+// instead of staying owned by the daemon (typically root). Call before Start.
+func (s *Server) SetOwnerResolver(resolver OwnerResolver) {
+	s.ownerResolver = resolver
 }
 
 // AuthResponse represents the response from the panel's SFTP auth endpoint
@@ -192,6 +205,20 @@ func (s *Server) handleChannel(channel ssh.Channel, requests <-chan *ssh.Request
 			logger: s.logger,
 		}
 
+		// The daemon usually runs as root while the game server runs as an
+		// unprivileged user, so anything created over SFTP must be handed to
+		// that user or the server cannot modify it. When not running as root
+		// we cannot (and need not) change ownership.
+		if s.ownerResolver != nil && os.Geteuid() == 0 {
+			if uid, gid, ok := s.ownerResolver(context.Background(), serverUUID); ok {
+				handler.chown = true
+				handler.uid = uid
+				handler.gid = gid
+			} else {
+				s.logger.Warn("could not determine server user; SFTP uploads will keep the daemon's ownership", "server", serverUUID)
+			}
+		}
+
 		server := sftp.NewRequestServer(channel, sftp.Handlers{
 			FileGet:  handler,
 			FilePut:  handler,
@@ -332,6 +359,42 @@ func (s *Server) loadOrGenerateHostKey() (ssh.Signer, error) {
 type sftpHandler struct {
 	root   string
 	logger *slog.Logger
+
+	// When chown is set, everything created through this session is handed
+	// to uid/gid (the user the game server's container runs as).
+	chown bool
+	uid   int
+	gid   int
+}
+
+// own hands a single path to the game server's user. Symlinks are not followed.
+func (h *sftpHandler) own(path string) {
+	if !h.chown {
+		return
+	}
+	if err := os.Lchown(path, h.uid, h.gid); err != nil {
+		h.logger.Warn("failed to chown SFTP path to server user", "path", path, "uid", h.uid, "error", err)
+	}
+}
+
+// mkdirAll creates path and any missing parents, handing every directory it
+// had to create to the game server's user.
+func (h *sftpHandler) mkdirAll(path string) error {
+	// Find which ancestors are missing before creating them.
+	var created []string
+	for dir := path; dir != h.root && len(dir) > len(h.root); dir = filepath.Dir(dir) {
+		if _, err := os.Lstat(dir); err == nil {
+			break
+		}
+		created = append(created, dir)
+	}
+	if err := os.MkdirAll(path, 0755); err != nil {
+		return err
+	}
+	for _, dir := range created {
+		h.own(dir)
+	}
+	return nil
 }
 
 // resolvePath resolves a path within the jailed root
@@ -377,7 +440,7 @@ func (h *sftpHandler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	}
 
 	// Create parent directory if needed
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := h.mkdirAll(filepath.Dir(path)); err != nil {
 		return nil, sftp.ErrSSHFxFailure
 	}
 
@@ -388,6 +451,7 @@ func (h *sftpHandler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	if err != nil {
 		return nil, sftp.ErrSSHFxFailure
 	}
+	h.own(path)
 
 	return file, nil
 }
@@ -405,7 +469,7 @@ func (h *sftpHandler) Filecmd(r *sftp.Request) error {
 	case "Rmdir":
 		return os.RemoveAll(path)
 	case "Mkdir":
-		return os.MkdirAll(path, 0755)
+		return h.mkdirAll(path)
 	case "Rename":
 		newPath, err := h.resolvePath(r.Target)
 		if err != nil {

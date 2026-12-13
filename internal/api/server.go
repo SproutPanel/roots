@@ -50,6 +50,11 @@ func NewServer(cfg *config.Config, configPath string, dockerClient *docker.Clien
 	return s
 }
 
+// ServerOwner returns the uid/gid the given server's container runs as.
+func (s *Server) ServerOwner(ctx context.Context, uuid string) (int, int, bool) {
+	return s.serverMgr.ServerOwner(ctx, uuid)
+}
+
 // ServerCount returns the number of loaded servers
 func (s *Server) ServerCount() int {
 	return s.serverMgr.ServerCount()

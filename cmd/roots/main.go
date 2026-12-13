@@ -204,6 +204,8 @@ func runDaemon() error {
 		if err != nil {
 			return fmt.Errorf("failed to create SFTP server: %w", err)
 		}
+		// Hand SFTP uploads to the user each game server runs as
+		sftpServer.SetOwnerResolver(server.ServerOwner)
 	}
 
 	// Handle shutdown signals

@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/sproutpanel/roots/internal/config"
 	"github.com/sproutpanel/roots/internal/docker"
+	"github.com/sproutpanel/roots/internal/filesystem"
 	"github.com/sproutpanel/roots/internal/games"
 	gameshytale "github.com/sproutpanel/roots/internal/games/hytale"
 	"github.com/sproutpanel/roots/internal/games/minecraft"
@@ -2085,14 +2086,10 @@ func getVersionFromEnv(env map[string]string) string {
 	return ""
 }
 
-// chownRecursive changes ownership of a directory and all its contents
+// chownRecursive hands a path (and everything under it) to uid/gid and makes
+// sure that user can read and write it. Symlinks are not followed.
 func chownRecursive(path string, uid, gid int) error {
-	return filepath.WalkDir(path, func(name string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		return os.Chown(name, uid, gid)
-	})
+	return filesystem.RepairPermissions(path, uid, gid, true).Err()
 }
 
 // parseCommand splits a command string into args, handling quotes
